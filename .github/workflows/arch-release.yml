@@ -1,0 +1,76 @@
+name: Arch Linux release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - '[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - name: Install build and runtime dependencies
+        run: >-
+          pacman -Syu --needed --noconfirm git bubblewrap dbus glib2 python-gobject
+          python-build python-installer python-setuptools python-wheel
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build and test the tagged source
+        shell: bash
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          useradd --create-home builder
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          epoch=$(git log -1 --format=%ct)
+          archive="/home/builder/deskcage-$version.tar.gz"
+          git archive --prefix="deskcage-$version/" --output="$archive" HEAD
+          digest=$(sha256sum "$archive")
+          sed -e "s/@VERSION@/$version/" -e "s/@SHA256@/${digest%% *}/" \
+            packaging/arch/PKGBUILD.in > /home/builder/PKGBUILD
+
+          cd /home/builder
+          runuser -u builder -- env SOURCE_DATE_EPOCH="$epoch" makepkg --check
+          pacman -U --noconfirm deskcage-*.pkg.tar.zst
+          test "$(dcage --version)" = "dcage $version"
+          sha256sum deskcage-*.pkg.tar.zst > SHA256SUMS
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: arch-package
+          path: |
+            /home/builder/deskcage-*.pkg.tar.zst
+            /home/builder/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: arch-package
+
+      - name: Publish to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum --check SHA256SUMS
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" --clobber deskcage-*.pkg.tar.zst SHA256SUMS
+          else
+            gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+              --title "DeskCage $GITHUB_REF_NAME" deskcage-*.pkg.tar.zst SHA256SUMS
+          fi

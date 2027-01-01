@@ -1,0 +1,52 @@
+pkgname=deskcage
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc='Profile-based bubblewrap sandbox manager with long-lived instances'
+arch=('any')
+url='https://github.com/Vescrity/deskcage'
+license=('GPL-3.0-or-later')
+depends=('python>=3.11' 'python-gobject' 'glib2' 'bubblewrap' 'dbus')
+makedepends=('python-build' 'python-installer' 'python-setuptools' 'python-wheel')
+optdepends=(
+  'python-pyqt6: graphical profile editor (dcage-gui)'
+  'bus-bridge: host desktop integration in the default bridge mode'
+  'slirp4netns: isolated networking with Internet access'
+  'util-linux: unshare for isolated networking'
+)
+conflicts=('deskcage-git')
+source=("$pkgname-$pkgver.tar.gz")
+sha256sums=('@SHA256@')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  sed -i "s/^__version__ = .*/__version__ = \"$pkgver\"/" src/deskcage/__init__.py
+  local metadata=data/org.deskcage.DeskCage.metainfo.xml date
+  if ! grep -Fq "<release version=\"$pkgver\"" "$metadata"; then
+    date=$(date -u -d "@$SOURCE_DATE_EPOCH" +%F)
+    sed -i "/<releases>/a\\    <release version=\"$pkgver\" date=\"$date\"/>" "$metadata"
+  fi
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  python -m build --wheel --no-isolation
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  python tests/test_toml.py
+  python tests/test_sandbox.py
+  PYTHONPATH=tests python - <<'PY'
+from pathlib import Path
+from test_packaging import check_desktop_files, check_wheel
+
+check_desktop_files()
+check_wheel(next(Path('dist').glob('*.whl')))
+PY
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  python -m installer --destdir="$pkgdir" dist/*.whl
+  install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/$pkgname/"
+}
