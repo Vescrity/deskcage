@@ -135,6 +135,28 @@ def main() -> int:
                 assert order.order.currentRow() == 1
                 assert order.order.model().moveRow(root, 0, root, 5)
                 assert order.issues.topLevelItemCount() == 0
+
+                custom = {"type": "rw", "src": str(existing), "dst": "~"}
+                order._insert(1, custom)
+                order.order.setCurrentRow(0)
+                editor._refresh_preview()
+                assert order.issues.topLevelItemCount() == 1
+                assert order.remove_button.isEnabled()
+                order.remove_button.click()
+                profile = editor._collect_profile()
+                profile.validate()
+                assert profile.home == "none"
+                assert profile.mounts[:2] == [{"group": "home"}, custom]
+                assert order.rows[0] == [] and order.issues.topLevelItemCount() == 0
+                assert not order.remove_button.isEnabled()
+                order.edit_button.click()
+                assert tabs.currentWidget().isAncestorOf(editor.home_combo)
+                tabs.setCurrentWidget(editor._mount_page)
+                order.order.setCurrentRow(2)
+                assert not order.remove_button.isEnabled()
+                order.order.setCurrentRow(1)
+                order.remove_button.click()
+                assert order.entries() == editor.profile.mounts
             finally:
                 editor.discard()
 

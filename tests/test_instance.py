@@ -69,6 +69,20 @@ def test_none(env: harness.TestEnv) -> None:
         instance.stop()
 
 
+def test_no_home(env: harness.TestEnv) -> None:
+    profile = Profile(id="no-home", home="none", bus="none", x11=False)
+    instance = Instance("no-home", profile, env.address, caller_env={"HOME": "/home/no-mount"})
+    instance.start()
+    try:
+        script = 'test "$HOME" = /home/no-mount && test ! -e "$HOME" && pwd'
+        for cwd, expected in (("", "/"), ("/tmp", "/tmp")):
+            info = instance.spawn(["sh", "-c", script], cwd=cwd)
+            assert wait_status(instance, info.pid) == 0
+            assert log_of(instance, info.pid).strip() == expected
+    finally:
+        instance.stop()
+
+
 def test_isolated(env: harness.TestEnv) -> None:
     profile = Profile(id="iso", home="tmp", bus="isolated", keep_alive=True)
     instance = Instance("iso-1", profile, env.address)
@@ -178,6 +192,7 @@ def test_slirp(env: harness.TestEnv) -> None:
     src = env.dir / "home"
     src.mkdir()
     (src / "marker").write_text("private-home")
+    profile.home = "none"
     profile.mounts.insert(1, {"type": "rw", "src": str(src), "dst": "~"})
     instance = Instance("private-test", profile, env.address)
     instance.start()
@@ -203,6 +218,7 @@ def main() -> int:
     with harness.TestEnv() as env:
         test_slirp(env)
         test_none(env)
+        test_no_home(env)
         test_isolated(env)
         test_bridge(env)
         test_tmpbind_strict(env)

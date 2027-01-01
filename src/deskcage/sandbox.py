@@ -287,7 +287,7 @@ def build(
     for key, value in environment(profile, layout, bus_address).items():
         args += ["--setenv", key, value]
 
-    args += ["--chdir", layout.home]
+    args += ["--chdir", "/" if profile.home == "none" else layout.home]
 
     args += [
         "--",
@@ -372,6 +372,8 @@ def tmpbind_missing(
 
 
 def _home_mounts(profile: Profile, layout: Layout) -> list[Mount]:
+    if profile.home == "none":
+        return []
     if profile.home == "tmp":
         return [Mount("tmpfs", layout.home)]
     if profile.home == "ro":

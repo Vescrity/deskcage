@@ -151,7 +151,7 @@ command = [
 ]
 keep_alive = true
 network = "host"
-home = "tmp"                 # tmp | bind | ro | tmpbind
+home = "tmp"                 # tmp | bind | ro | tmpbind | none
 hostname = ""                # 默认 deskcage-<id>
 extra_args = []
 
@@ -231,8 +231,9 @@ MOZ_ENABLE_WAYLAND = "1"     # 字符串：固定值
 | `tmpfs` | `--tmpfs`，宿主内容不可见 | 不变 |
 | `tmpbind` | `--overlay-src PATH --tmp-overlay PATH`，宿主内容只读可见，写入进临时层 | 不变 |
 
-`home` 的四种模式对应 `tmpfs $HOME`、读写 bind、只读 bind、以及整个家目录的
-`tmpbind`（真实家目录可见但写入丢弃）。`~` 和环境变量在宿主机上展开。
+`home` 可选空 tmpfs、读写 bind、只读 bind 或整个家目录的 `tmpbind`。设置
+`home = "none"` 时，`home` 组不生成挂载，自定义挂载仍然生效。若沙盒内没有
+`$HOME` 目录且未指定工作目录，命令从 `/` 启动。`~` 和环境变量在宿主机上展开。
 
 未设置 `mounts` 时按以下默认顺序挂载，后挂载的覆盖先挂载的：
 
@@ -258,7 +259,7 @@ MOZ_ENABLE_WAYLAND = "1"     # 字符串：固定值
 下面的配置将一个持久化目录挂到沙盒的 `$HOME`，再挂载桌面资源和游戏目录：
 
 ```toml
-home = "tmp"
+home = "none"
 mounts = [
     { group = "home" },
     { type = "rw", src = "~/SandboxData", dst = "~" },

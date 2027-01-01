@@ -9,7 +9,7 @@ from typing import Any
 
 from . import tomlwrite
 
-HOME_MODES = ("tmp", "bind", "ro", "tmpbind")
+HOME_MODES = ("tmp", "bind", "ro", "tmpbind", "none")
 BUS_MODES = ("none", "isolated", "bridge")
 NETWORK_MODES = ("host", "none", "slirp")
 MOUNT_GROUPS = ("home", "runtime", "x11", "devices", "files")

@@ -167,7 +167,7 @@ command = [
 ]
 keep_alive = true
 network = "host"
-home = "tmp"                 # tmp | bind | ro | tmpbind
+home = "tmp"                 # tmp | bind | ro | tmpbind | none
 hostname = ""                # default: deskcage-<id>
 extra_args = []
 
@@ -254,9 +254,10 @@ shell, and `--env KEY=VALUE` to set it for that command only.
 | `tmpfs` | `--tmpfs`, host content hidden | unchanged |
 | `tmpbind` | `--overlay-src PATH --tmp-overlay PATH`, host content visible read-only, writes go to a temporary layer | unchanged |
 
-The four `home` modes mirror this for `$HOME`: empty tmpfs, read-write bind,
-read-only bind, and a whole-home `tmpbind` overlay.  `~` and environment
-variables are expanded on the host.
+`home` can use an empty tmpfs, a read-write or read-only bind, or a whole-home
+`tmpbind` overlay. With `home = "none"`, the `home` group adds no mounts.
+Custom mounts still apply. Commands start in `/` if `$HOME` is missing and no
+working directory was specified. `~` and environment variables expand on the host.
 
 By default, mounts are generated in this order, and a later mount overrides an earlier
 one with the same destination:
@@ -286,7 +287,7 @@ the **Mount order** tab. This example mounts a persistent sandbox home before
 desktop sockets and the games directory:
 
 ```toml
-home = "tmp"
+home = "none"
 mounts = [
     { group = "home" },
     { type = "rw", src = "~/SandboxData", dst = "~" },

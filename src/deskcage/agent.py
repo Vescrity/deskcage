@@ -256,7 +256,10 @@ class Agent:
                 ):
                     client.send({"id": request_id, "ok": False, "error": "invalid env"})
                     return
-                cwd = request.get("cwd") or os.environ.get("HOME", "/")
+                cwd = request.get("cwd")
+                if not cwd:
+                    home = os.environ.get("HOME", "/")
+                    cwd = home if os.path.isdir(home) else "/"
                 pid, log = self._spawn(argv, env, cwd)
                 reply(pid=pid, log=log)
             elif command == "set_keep":

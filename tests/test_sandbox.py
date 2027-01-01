@@ -268,6 +268,16 @@ def custom_order() -> None:
     assert "--chmod" in argv and "/no/such/source" not in argv
     assert sandbox.tmpbind_missing(profile) == ["/no/such/source"]
     assert sandbox.uses_tmpbind(profile)
+    profile.home = "none"
+    profile.validate()
+    rows = sandbox.mount_rows(profile, base)
+    assert rows[0] == []
+    assert [m for row in rows for m in row if m.dest == base.home] == rows[1]
+    assert not sandbox.analyze_mounts(rows)
+    argv = sandbox.build(profile, base, None)
+    assert base.home not in arg_value(argv, "--tmpfs")
+    assert arg_value(argv, "--chdir") == ["/"]
+    assert sandbox.environment(profile, base, None)["HOME"] == base.home
     for mode in ("host", "none", "slirp"):
         profile.network = mode
         argv = sandbox.build(profile, base, None)

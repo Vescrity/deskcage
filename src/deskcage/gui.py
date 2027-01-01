@@ -509,6 +509,8 @@ class MountDialog(QDialog):
 
 class MountOrder(QWidget):
     changed = pyqtSignal()
+    edit_group = pyqtSignal(str)
+    disable_home = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -523,16 +525,20 @@ class MountOrder(QWidget):
         layout.addWidget(self.order, 2)
         row = QHBoxLayout()
         layout.addLayout(row)
-        for label, callback in (
-            (self.tr("Add mount"), lambda: self.edit(True)),
-            (self.tr("Edit"), lambda: self.edit(False)),
-            (self.tr("Remove"), self.remove),
-            (self.tr("Reset order"), self.reset),
-            (self.tr("Mount tree"), self.show_tree),
+        self.edit_button = QPushButton(self.tr("Edit"))
+        self.remove_button = QPushButton()
+        for button, callback in (
+            (QPushButton(self.tr("Add mount")), lambda: self.edit(True)),
+            (self.edit_button, lambda: self.edit(False)),
+            (self.remove_button, self.remove),
+            (QPushButton(self.tr("Reset order")), self.reset),
+            (QPushButton(self.tr("Mount tree")), self.show_tree),
         ):
-            button = QPushButton(label)
             button.clicked.connect(callback)
             row.addWidget(button)
+        self._home_enabled = False
+        self.order.currentItemChanged.connect(self._update_actions)
+        self._update_actions()
         self.note = QLabel(self.tr("Mounts run in order. Optional paths, symlinks and extra arguments may change the result."))
         self.note.setWordWrap(True)
         layout.addWidget(self.note)
@@ -545,6 +551,17 @@ class MountOrder(QWidget):
         layout.addWidget(self.issues, 1)
         self.rows = []
         self.effective = []
+
+    def _update_actions(self):
+        item = self.order.currentItem()
+        group = item.data(Qt.ItemDataRole.UserRole).get("group") if item else None
+        removable = group is None or (group == "home" and self._home_enabled)
+        self.edit_button.setEnabled(item is not None)
+        self.remove_button.setEnabled(item is not None and removable)
+        self.remove_button.setText(self.tr("Disable home mount") if group == "home" else self.tr("Remove"))
+        self.remove_button.setToolTip(
+            "" if removable else self.tr("Built-in groups stay in the list. Use Edit to change their settings.")
+        )
 
     def _jump(self, item, column):
         issue = item.data(0, Qt.ItemDataRole.UserRole)
@@ -565,9 +582,13 @@ class MountOrder(QWidget):
 
     def edit(self, new):
         current = self.order.currentItem()
-        if not new and (not current or "group" in current.data(Qt.ItemDataRole.UserRole)):
+        if not new and not current:
             return
-        dialog = MountDialog({} if new else current.data(Qt.ItemDataRole.UserRole), self)
+        entry = {} if new else current.data(Qt.ItemDataRole.UserRole)
+        if "group" in entry:
+            self.edit_group.emit(entry["group"])
+            return
+        dialog = MountDialog(entry, self)
         if dialog.exec():
             if new:
                 index = self.order.currentRow()+1 if current else self.order.count()
@@ -580,9 +601,16 @@ class MountOrder(QWidget):
 
     def remove(self):
         item = self.order.currentItem()
-        if item and "group" not in item.data(Qt.ItemDataRole.UserRole):
+        if not item:
+            return
+        group = item.data(Qt.ItemDataRole.UserRole).get("group")
+        if group == "home":
+            self.disable_home.emit()
+        elif group is None:
             self.order.takeItem(self.order.currentRow())
-            self.changed.emit()
+        else:
+            return
+        self.changed.emit()
 
     def reset(self):
         if self.entries() == default_mounts():
@@ -592,6 +620,8 @@ class MountOrder(QWidget):
             self.changed.emit()
 
     def update_analysis(self, profile):
+        self._home_enabled = profile.home != "none"
+        self._update_actions()
         layout = sandbox.preview_layout("preview")
         self.rows = sandbox.mount_rows(profile, layout)
         self.effective = [m for row in self.rows for m in row]
@@ -620,6 +650,8 @@ class MountOrder(QWidget):
             item = self.order.item(i)
             if "group" in entry:
                 text = f"[{entry['group']}]  ({len(self.rows[i])})"
+                if entry["group"] == "home" and not self._home_enabled:
+                    text += self.tr(" (disabled)")
             else:
                 paths = " → ".join(entry[k] for k in ("src", "dst") if k in entry)
                 text = f"{entry['type']}  {paths}"
@@ -719,6 +751,10 @@ class ProfileEditor(QDialog):
         self._connect_preview()
         self.mount_order.changed.connect(self._refresh_preview)
         self.mount_order.changed.connect(self._update_warnings)
+        self.mount_order.edit_group.connect(self._edit_mount_group)
+        self.mount_order.disable_home.connect(
+            lambda: self.home_combo.setCurrentIndex(self.home_combo.findData("none"))
+        )
         self.mount_order.order.currentRowChanged.connect(self._schedule_preview)
         self._update_warnings()
         self._refresh_preview()
@@ -817,6 +853,22 @@ class ProfileEditor(QDialog):
     def _schedule_preview(self, *_args) -> None:
         self._preview_timer.start(150)
 
+    def _edit_mount_group(self, group: str) -> None:
+        target = {
+            "home": self.home_combo,
+            "runtime": self.wayland_check,
+            "x11": self.x11_check,
+            "devices": self.dri_check,
+            "files": self.ro_edit,
+        }[group]
+        for index in range(self._tabs.count()):
+            page = self._tabs.widget(index)
+            if page.isAncestorOf(target):
+                self._tabs.setCurrentWidget(page)
+                page.ensureWidgetVisible(target)
+                target.setFocus()
+                return
+
     def _tab_changed(self, index: int) -> None:
         self._apply_preview_room()
         if self._tabs.widget(index) is self._env_page:
@@ -893,7 +945,7 @@ class ProfileEditor(QDialog):
             self.preview.setPlainText(self.tr("Preview unavailable: {}").format(str(exc)))
             return
         values = sections.get(key)
-        if values is None:
+        if not values:
             if key in ("Read-only", "Read-write", "Tmpfs", "Tmpbind"):
                 message = self.tr("{}: no paths configured.").format(key)
             else:
@@ -1071,6 +1123,12 @@ class ProfileEditor(QDialog):
                 "Show the real home through an overlay: reads see your files, writes "
                 "go to a temporary layer and disappear when the sandbox exits."
             ),
+            Qt.ItemDataRole.ToolTipRole,
+        )
+        self.home_combo.addItem(self.tr("none - no automatic home mount"), "none")
+        self.home_combo.setItemData(
+            self.home_combo.findData("none"),
+            self.tr("Skip the built-in $HOME mount. Custom mounts still apply. If $HOME is missing, commands start in /."),
             Qt.ItemDataRole.ToolTipRole,
         )
         self.home_combo.currentIndexChanged.connect(self._update_warnings)

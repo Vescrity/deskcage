@@ -167,9 +167,10 @@ def main() -> int:
         assert extra["devices"]["nvidia"] is True, extra
         assert extra["desktop"]["a11y"] is True, extra
         env.cli("profile", "delete", "nv")
-        env.cli("profile", "create", "private", "--network", "slirp")
+        env.cli("profile", "create", "private", "--network", "slirp", "--home", "none")
         private = tomllib.loads(env.cli("profile", "show", "private").stdout)
         assert private["network"] == "slirp" and private["slirp"]["disable_host_loopback"]
+        assert private["home"] == "none"
         env.cli("profile", "delete", "private")
 
         assert "stopped" in env.cli("daemon", "--stop").stdout

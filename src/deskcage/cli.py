@@ -22,7 +22,7 @@ from .client import (
     start_daemon,
     wait_name,
 )
-from .profile import NETWORK_MODES, Profile, ProfileError
+from .profile import HOME_MODES, NETWORK_MODES, Profile, ProfileError
 
 
 # --------------------------------------------------------------------- helpers
@@ -747,7 +747,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--from", dest="from_profile", metavar="PROFILE")
     p.add_argument("--command", action="append", metavar="CMD")
     p.add_argument("--bus", choices=["none", "isolated", "bridge"])
-    p.add_argument("--home", choices=["tmp", "bind", "ro", "tmpbind"])
+    p.add_argument("--home", choices=HOME_MODES)
     p.add_argument("--network", choices=NETWORK_MODES)
     p.add_argument("--keep", dest="keep", action="store_true", default=None)
     p.add_argument("--no-keep", dest="keep", action="store_false")
