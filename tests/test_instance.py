@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import shutil
 import sys
+from unittest.mock import patch
 import time
 
 import harness
@@ -148,8 +151,57 @@ def test_release(env: harness.TestEnv) -> None:
     assert "released-line" in log_of(instance, info.pid)
 
 
+def test_slirp(env: harness.TestEnv) -> None:
+    profile = Profile(id="private", network="slirp", bus="none", slirp_mtu=1500)
+    with patch("deskcage.instance.shutil.which", return_value=None):
+        try:
+            Instance("missing", profile, env.address).start()
+        except InstanceError as exc:
+            assert "requires" in str(exc)
+        else:
+            raise AssertionError("started without a slirp helper")
+    if not shutil.which("slirp4netns"):
+        return
+    with patch.dict(os.environ, PATH=str(env.dir) + os.pathsep + os.environ["PATH"]):
+        failing = env.dir / "slirp4netns"
+        failing.write_text("#!/bin/sh\nexit 1\n")
+        failing.chmod(0o700)
+        broken = Instance("broken", profile, env.address)
+        try:
+            broken.start()
+        except InstanceError as exc:
+            assert "did not become ready" in str(exc), exc
+            assert broken.released and broken.proc is None and broken._network is None
+        else:
+            broken.stop()
+            raise AssertionError("network setup failure ignored")
+    src = env.dir / "home"
+    src.mkdir()
+    (src / "marker").write_text("private-home")
+    profile.mounts.insert(1, {"type": "rw", "src": str(src), "dst": "~"})
+    instance = Instance("private-test", profile, env.address)
+    instance.start()
+    try:
+        helper = instance._network.proc
+        assert helper.poll() is None
+        assert "--disable-host-loopback" in helper.args
+        info = instance.spawn(["/usr/bin/python3", "-c", (
+            "import os,socket; print(os.readlink('/proc/self/ns/net')); "
+            "print(socket.if_nameindex()); print(open('/etc/resolv.conf').read()); "
+            "print(open('marker').read())"
+        )])
+        assert wait_status(instance, info.pid) == 0
+        text = log_of(instance, info.pid)
+        assert os.readlink("/proc/self/ns/net") not in text, text
+        assert "tap0" in text and "nameserver 10.0.2.3" in text and "private-home" in text, text
+    finally:
+        instance.stop()
+    assert instance.wait_released() and helper.poll() is not None
+
+
 def main() -> int:
     with harness.TestEnv() as env:
+        test_slirp(env)
         test_none(env)
         test_isolated(env)
         test_bridge(env)

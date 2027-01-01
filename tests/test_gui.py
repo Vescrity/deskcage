@@ -55,7 +55,7 @@ def main() -> int:
                 tabs = editor.findChild(QTabWidget)
                 assert [
                     tabs.tabText(i) for i in range(tabs.count())
-                ] == ["General", "Files", "Devices", "Environment"]
+                ] == ["General", "Files", "Devices", "Mount order", "Environment"]
                 assert editor.home_combo.findData("tmpbind") >= 0
                 assert editor.dri_check.toolTip()
                 assert "screen" in editor.wayland_check.toolTip()
@@ -115,6 +115,26 @@ def main() -> int:
                     assert "\n  --unshare-user" in text, text[:200]
                 finally:
                     dialog.reject()
+
+                editor.network_combo.setCurrentIndex(editor.network_combo.findData("slirp"))
+                editor.mtu.setValue(1500)
+                assert editor._collect_profile().network == "slirp"
+                assert editor._collect_profile().slirp_mtu == 1500
+                assert editor.block_loopback.isChecked()
+                editor.tmpfs_edit.set_paths(["~/Games"])
+                tabs.setCurrentWidget(editor._mount_page)
+                order = editor.mount_order
+                assert order.entries() == editor.profile.mounts
+                root = order.order.rootIndex()
+                assert order.order.model().moveRow(root, 4, root, 0)
+                assert editor._collect_profile().mounts[0] == {"group": "files"}
+                assert "Games" in order.order.item(0).toolTip()
+                issue = order.issues.topLevelItem(0)
+                assert issue.text(0) == "Hidden by parent", issue.text(0)
+                order.issues.itemClicked.emit(issue, 2)
+                assert order.order.currentRow() == 1
+                assert order.order.model().moveRow(root, 0, root, 5)
+                assert order.issues.topLevelItemCount() == 0
             finally:
                 editor.discard()
 
@@ -148,7 +168,7 @@ def main() -> int:
 
                 # Hovering a preset previews it in the shared box, which
                 # grows to fit the content.
-                env_editor._tabs.setCurrentIndex(3)
+                env_editor._tabs.setCurrentWidget(env_editor._env_page)
                 env_editor.env_presets.itemEntered.emit(env_editor.env_presets.item(1))
                 app.processEvents()
                 detail = env_editor.preview.toPlainText()
@@ -163,7 +183,7 @@ def main() -> int:
                 app.processEvents()
                 assert env_editor.preview.toPlainText() == ""
                 assert env_editor.preview.height() == 160
-                env_editor._tabs.setCurrentIndex(3)
+                env_editor._tabs.setCurrentWidget(env_editor._env_page)
                 app.processEvents()
                 assert env_editor.preview.height() == 350
 

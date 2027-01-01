@@ -22,7 +22,7 @@ from .client import (
     start_daemon,
     wait_name,
 )
-from .profile import Profile, ProfileError
+from .profile import NETWORK_MODES, Profile, ProfileError
 
 
 # --------------------------------------------------------------------- helpers
@@ -375,6 +375,8 @@ def cmd_profile_command(args) -> int:
     client = ManagerClient.connect()
     profile = Profile.from_toml(args.id, client.get_profile(args.id))
     argv = sandbox.preview_argv(profile)
+    for warning in sandbox.mount_warnings(profile, sandbox.preview_layout(args.id)):
+        print(f"dcage: {warning}", file=sys.stderr)
     if args.json:
         print(json.dumps(argv))
     elif args.one_line:
@@ -402,8 +404,8 @@ def cmd_profile_create(args) -> int:
         profile.bus = args.bus
     if args.home:
         profile.home = args.home
-    if args.no_network:
-        profile.network = False
+    if args.network:
+        profile.network = args.network
     if args.keep is not None:
         profile.keep_alive = args.keep
     if args.nvidia:
@@ -668,6 +670,7 @@ def cmd_doctor(args) -> int:
     print(f"dcage                {__version__}")
     print(f"python               {sys.version.split()[0]}")
     print(f"bwrap                {shutil.which('bwrap') or 'MISSING'}")
+    print(f"slirp4netns          {shutil.which('slirp4netns') or 'MISSING (optional)'}")
     print(f"dbus-daemon          {shutil.which('dbus-daemon') or 'MISSING'}")
     print(f"bus-bridge           {config.find_bus_bridge() or 'MISSING'}")
     overlay = "available" if sandbox.overlay_supported() else "MISSING (tmpbind unusable)"
@@ -745,7 +748,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--command", action="append", metavar="CMD")
     p.add_argument("--bus", choices=["none", "isolated", "bridge"])
     p.add_argument("--home", choices=["tmp", "bind", "ro", "tmpbind"])
-    p.add_argument("--no-network", action="store_true")
+    p.add_argument("--network", choices=NETWORK_MODES)
     p.add_argument("--keep", dest="keep", action="store_true", default=None)
     p.add_argument("--no-keep", dest="keep", action="store_false")
     p.add_argument("--nvidia", action="store_true", help="pass through /dev/nvidia*")

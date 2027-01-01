@@ -53,6 +53,9 @@ def _scalar(value: Any) -> str:
         return repr(value)
     if isinstance(value, str):
         return _quote(value)
+    if isinstance(value, dict):
+        fields = (f"{_key(k)} = {_scalar(v)}" for k, v in value.items())
+        return "{ " + ", ".join(fields) + " }"
     if isinstance(value, (list, tuple)):
         return "[" + ", ".join(_scalar(item) for item in value) + "]"
     raise TomlError(f"cannot serialize {type(value).__name__}")

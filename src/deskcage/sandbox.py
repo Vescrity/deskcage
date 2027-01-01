@@ -180,14 +180,10 @@ def build(
 
     1. namespace/session flags;
     2. base skeleton (/dev, /proc, /tmp, /var, /usr, /etc, /run);
-    3. home directory;
-    4. runtime directory and desktop sockets;
-    5. X11;
-    6. devices;
-    7. profile file mounts (readonly, readwrite, tmpfs, tmpbind);
-    8. the control channel and its log directory, always last — and in that
+    3. profile.mounts, defaulting to home, runtime, X11, devices and files;
+    4. the control channel and its log directory, always last — and in that
        order, because ``/run/dcage/logs`` lives inside ``/run/dcage``;
-    9. ``extra_args``, then environment and the agent.
+    5. ``extra_args``, then environment and the agent.
     """
     args: list[str] = ["bwrap"]
 
@@ -225,8 +221,12 @@ def build(
         "1777",
         "/var/tmp",
     ]
-    if not profile.network:
+    if profile.network == "none":
         args += ["--unshare-net"]
+    elif profile.network == "slirp":
+        # The outer process retains the user namespace that owns the network
+        # even after bwrap switches its child to a more restricted one.
+        args[:0] = ["unshare", "--user", "--map-current-user", "--net", "--mount", "--"]
 
     args += [
         "--ro-bind",
@@ -258,7 +258,9 @@ def build(
     ]
 
     resolv = _resolv_target()
-    if resolv:
+    if profile.network == "slirp":
+        args += ["--ro-bind", str(layout.instance_dir / "resolv.conf"), resolv or "/etc/resolv.conf"]
+    elif resolv:
         args += ["--ro-bind-try", resolv, resolv]
 
     for mount in all_mounts(profile, layout):
@@ -303,11 +305,6 @@ def build(
 
 # --------------------------------------------------------------------- mounts
 
-#: Mount kinds that compete for the same destination.  ``dir`` and ``chmod``
-#: are setup operations, not mounts, so they are never deduplicated.
-_MOUNT_KINDS = frozenset({"ro", "rw", "dev", "tmpfs", "overlay"})
-
-
 @dataclass(frozen=True)
 class Mount:
     """One bwrap mount, rendered in list order."""
@@ -315,14 +312,17 @@ class Mount:
     kind: str
     dest: str
     source: str = ""
+    optional: bool = True
+
+    def skipped(self) -> bool:
+        return self.optional and self.kind in ("ro", "rw", "dev") and not os.path.exists(self.source)
 
     def argv(self) -> list[str]:
-        if self.kind == "ro":
-            return ["--ro-bind-try", self.source, self.dest]
-        if self.kind == "rw":
-            return ["--bind-try", self.source, self.dest]
-        if self.kind == "dev":
-            return ["--dev-bind-try", self.source, self.dest]
+        if self.kind in ("ro", "rw", "dev"):
+            flag = {"ro": "--ro-bind", "rw": "--bind", "dev": "--dev-bind"}[self.kind]
+            return [flag + ("-try" if self.optional else ""), self.source, self.dest]
+        if self.kind == "symlink":
+            return ["--symlink", self.source, self.dest]
         if self.kind == "tmpfs":
             return ["--tmpfs", self.dest]
         if self.kind == "overlay":
@@ -336,8 +336,12 @@ class Mount:
         raise ValueError(f"unknown mount kind: {self.kind!r}")
 
 
+def tmpbind_sources(profile: Profile) -> list[str]:
+    return profile.tmpbind + [m["src"] for m in profile.mounts if m.get("type") == "tmpbind"]
+
+
 def uses_tmpbind(profile: Profile) -> bool:
-    return profile.home == "tmpbind" or bool(profile.tmpbind)
+    return profile.home == "tmpbind" or bool(tmpbind_sources(profile))
 
 
 def overlay_supported() -> bool:
@@ -362,7 +366,7 @@ def tmpbind_missing(
 
     return [
         path
-        for path in (expand_path(value, env) for value in profile.tmpbind)
+        for path in (expand_path(value, env) for value in tmpbind_sources(profile))
         if not os.path.exists(path)
     ]
 
@@ -463,31 +467,94 @@ def _file_mounts(profile: Profile, layout: Layout) -> list[Mount]:
     return mounts
 
 
-def _dedupe(mounts: list[Mount]) -> list[Mount]:
-    """Keep only the last mount for a destination (later stages win)."""
-
-    last = {
-        mount.dest: index
-        for index, mount in enumerate(mounts)
-        if mount.kind in _MOUNT_KINDS
+def mount_rows(profile: Profile, layout: Layout) -> list[list[Mount]]:
+    """Keep one row per editor entry, even for disabled groups or skipped overlays."""
+    groups = {
+        "home": _home_mounts(profile, layout),
+        "runtime": _runtime_mounts(profile, layout),
+        "x11": _x11_mounts(profile, layout),
+        "devices": _device_mounts(profile),
+        "files": _file_mounts(profile, layout),
     }
-    return [
-        mount
-        for index, mount in enumerate(mounts)
-        if mount.kind not in _MOUNT_KINDS or last[mount.dest] == index
-    ]
+    rows = []
+    for item in profile.mounts:
+        if "group" in item:
+            rows.append(groups[item["group"]])
+            continue
+        kind = item["type"]
+        src = item.get("src", "")
+        dst = expand_path(item.get("dst", src), layout.env)
+        if kind == "symlink" and not src.startswith(("~", "$", "/")):
+            src = _expand_vars(src, layout.env)
+        elif src and kind != "chmod":
+            src = expand_path(src, layout.env)
+        if kind == "tmpbind":
+            if not os.path.exists(src):
+                rows.append([])
+                continue
+            kind = "overlay"
+        rows.append([Mount(kind, dst, src, item.get("optional", False))])
+    return rows
 
 
 def all_mounts(profile: Profile, layout: Layout) -> list[Mount]:
-    """Every ordered mount, with home first and profile entries last."""
+    return [m for row in mount_rows(profile, layout) for m in row]
 
-    return _dedupe(
-        _home_mounts(profile, layout)
-        + _runtime_mounts(profile, layout)
-        + _x11_mounts(profile, layout)
-        + _device_mounts(profile)
-        + _file_mounts(profile, layout)
-    )
+
+@dataclass(frozen=True)
+class MountConflict:
+    earlier: int
+    later: int
+    kind: str
+    path: str
+    target: str
+
+    def message(self) -> str:
+        return f"mount #{self.earlier+1} {self.path}: {self.kind} (#{self.later+1} {self.target})"
+
+
+def _analyze(rows: list[list[Mount]]) -> tuple[list[MountConflict], list[Mount]]:
+    """Compare sandbox destinations lexically; host realpaths need not apply inside."""
+    issues = []
+    visible: list[tuple[int, Mount]] = []
+    for i, row in enumerate(rows):
+        for mount in row:
+            if mount.kind in ("dir", "chmod"):
+                continue
+            retained = []
+            ancestor = None
+            for j, previous in visible:
+                if Path(previous.dest).is_relative_to(mount.dest):
+                    kind = "hidden"
+                    if "symlink" in (previous.kind, mount.kind):
+                        kind = "symlink"
+                    elif previous.dest == mount.dest:
+                        kind = "duplicate" if previous.argv() == mount.argv() else "replaced"
+                    issues.append(MountConflict(j, i, kind, previous.dest, mount.dest))
+                else:
+                    retained.append((j, previous))
+                    if Path(mount.dest).is_relative_to(previous.dest):
+                        ancestor = (j, previous)
+            if ancestor:
+                j, parent = ancestor
+                if parent.kind == "symlink":
+                    issues.append(MountConflict(j, i, "symlink", parent.dest, mount.dest))
+                elif parent.kind == "ro" and mount.kind in ("rw", "dev"):
+                    issues.append(MountConflict(j, i, "writable", parent.dest, mount.dest))
+            visible = retained + [(i, mount)]
+    return issues, [mount for _, mount in visible]
+
+
+def analyze_mounts(rows: list[list[Mount]]) -> list[MountConflict]:
+    return _analyze([[m for m in row if not m.skipped()] for row in rows])[0]
+
+
+def visible_mounts(mounts: list[Mount]) -> list[Mount]:
+    return _analyze([[m for m in mounts if not m.skipped()]])[1]
+
+
+def mount_warnings(profile: Profile, layout: Layout) -> list[str]:
+    return [issue.message() for issue in analyze_mounts(mount_rows(profile, layout))]
 
 
 def _lines(mounts: list[Mount]) -> list[str]:
@@ -684,7 +751,10 @@ def command_lines(argv: list[str]) -> list[str]:
         return []
     lines: list[str] = []
     index = 0
-    if argv[0] == "bwrap":
+    if argv[0] == "unshare" and "bwrap" in argv:
+        index = argv.index("bwrap") + 1
+        lines.append(shlex.join(argv[:index]))
+    elif argv[0] == "bwrap":
         lines.append("bwrap")
         index = 1
     while index < len(argv):

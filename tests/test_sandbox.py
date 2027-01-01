@@ -102,10 +102,7 @@ def mount_order() -> None:
     # Missing sources have no -try variant and are skipped.
     assert str(missing) not in argv
 
-    # Later stages win for the same destination (readwrite beats readonly).
-    indices = [i for i, item in enumerate(argv) if item == "/tmp/same"]
-    assert len(indices) == 2, indices
-    assert argv[indices[0] - 1] == "--bind-try", argv[indices[0] - 3 : indices[0] + 2]
+    assert index_of(argv, "--ro-bind-try", "/tmp/same") < index_of(argv, "--bind-try", "/tmp/same")
 
     # Sockets are read-only bind mounts and still connectable.
     assert index_of(argv, "--ro-bind-try", wayland) < index_of(
@@ -253,7 +250,42 @@ def caller_environment() -> None:
     assert sandbox.tmpbind_missing(profile, host) == []
 
 
+def custom_order() -> None:
+    profile = Profile(id="custom", readwrite=["~/Games"])
+    base = sandbox.preview_layout("test")
+    profile.mounts.insert(1, {"type": "rw", "src": "~/data", "dst": "~"})
+    profile.mounts += [
+        {"type": "symlink", "src": "../target", "dst": "~/link"},
+        {"type": "dir", "dst": "~/test"},
+        {"type": "chmod", "src": "0700", "dst": "~/test"},
+        {"type": "tmpbind", "src": "/no/such/source", "dst": "~/temp"},
+    ]
+    profile.validate()
+    argv = sandbox.build(profile, base, None)
+    assert index_of(argv, "--tmpfs", base.home) < index_of(argv, "--bind", base.home + "/data")
+    assert index_of(argv, "--bind", base.home + "/data") < index_of(argv, "--bind-try", base.home + "/Games")
+    assert index_of(argv, "--symlink", "../target") < index_of(argv, "--dir", base.home + "/test")
+    assert "--chmod" in argv and "/no/such/source" not in argv
+    assert sandbox.tmpbind_missing(profile) == ["/no/such/source"]
+    assert sandbox.uses_tmpbind(profile)
+    for mode in ("host", "none", "slirp"):
+        profile.network = mode
+        argv = sandbox.build(profile, base, None)
+        assert ("--unshare-net" in argv) == (mode == "none")
+        assert (argv[0] == "unshare") == (mode == "slirp")
+    m = sandbox.Mount
+    rows = [[m("ro", "/data", "/src", False)], [m("rw", "/data/game", "/game", False)],
+            [m("rw", "/database", "/db", False)], [m("tmpfs", "/data")], [m("tmpfs", "/data")],
+            [m("ro", "/database", "/no/such/source")]]
+    issues = sandbox.analyze_mounts(rows)
+    assert [(i.earlier, i.later, i.kind) for i in issues] == [
+        (0, 1, "writable"), (0, 3, "replaced"), (1, 3, "hidden"), (3, 4, "duplicate")
+    ]
+    assert sandbox.visible_mounts([r[0] for r in rows]) == [rows[2][0], rows[4][0]]
+
+
 def main() -> int:
+    custom_order()
     mount_order()
     resolv_symlink()
     caller_environment()
@@ -262,7 +294,7 @@ def main() -> int:
     profile = Profile(
         id="demo",
         home="bind",
-        network=False,
+        network="none",
         bus="isolated",
         readonly=["~/ro"],
         readwrite=["~/rw"],

@@ -18,6 +18,7 @@ from typing import Callable
 
 from . import config, sandbox
 from .bus import BusInfo, BusProcess
+from .network import SlirpNetwork
 from .profile import Profile
 
 
@@ -232,6 +233,7 @@ class Instance:
         self.error = ""
         self.processes: dict[int, ProcessInfo] = {}
         self._bus_process: BusProcess | None = None
+        self._network: SlirpNetwork | None = None
         self._lock = threading.Lock()
         self._closed = False
         self._released = threading.Event()
@@ -244,6 +246,11 @@ class Instance:
     # ------------------------------------------------------------------ start
 
     def start(self) -> "Instance":
+        self.profile.validate()
+        if self.profile.network == "slirp":
+            for command in ("unshare", "slirp4netns"):
+                if not shutil.which(command):
+                    raise InstanceError(f"network=slirp requires {command}")
         missing = sandbox.tmpbind_missing(self.profile, self.layout.env)
         if missing and self.profile.tmpbind_strict:
             raise InstanceError(
@@ -279,30 +286,23 @@ class Instance:
         try:
             self.bus = self._bus_process.start()
             argv = sandbox.build(self.profile, self.layout, self.bus.address, self.keep)
-            log = open(self.log_dir / "sandbox.log", "ab")
-            try:
+            if self.profile.network == "slirp":
+                (self.dir / "resolv.conf").write_text("nameserver 10.0.2.3\n")
+            with (self.log_dir / "sandbox.log").open("ab") as log:
                 for path in missing:
-                    log.write(
-                        f"dcage: skipping missing tmpbind source: {path}\n".encode()
-                    )
+                    log.write(f"dcage: skipping missing tmpbind source: {path}\n".encode())
+                for warning in sandbox.mount_warnings(self.profile, self.layout):
+                    log.write(f"dcage: {warning}\n".encode())
                 log.flush()
                 self.proc = subprocess.Popen(
-                    argv,
-                    stdin=subprocess.DEVNULL,
-                    stdout=log,
-                    stderr=log,
-                    close_fds=True,
+                    argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                 )
-            finally:
-                log.close()
-            link = AgentLink(self.run_dir / "control.sock", self._on_event)
-            try:
-                link.connect(self.proc, timeout=30.0)
-                link.request({"cmd": "ping"}, timeout=5.0)
-            except BaseException:
-                link.close()
-                raise
-            self.link = link
+            self.link = AgentLink(self.run_dir / "control.sock", self._on_event)
+            self.link.connect(self.proc, timeout=30.0)
+            self.link.request({"cmd": "ping"}, timeout=5.0)
+            if self.profile.network == "slirp":
+                self._network = SlirpNetwork(self.profile, self.log_dir / "network.log")
+                self._network.start(self.proc.pid)
         except BaseException as exc:
             self.error = str(exc)
             proc, self.proc = self.proc, None
@@ -465,6 +465,9 @@ class Instance:
         self._notify()
 
     def _teardown(self) -> None:
+        if self._network is not None:
+            self._network.stop()
+            self._network = None
         link, self.link = self.link, None
         if link is not None:
             link.close()

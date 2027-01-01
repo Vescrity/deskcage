@@ -150,7 +150,7 @@ command = [
     "--new-instance",
 ]
 keep_alive = true
-network = true
+network = "host"
 home = "tmp"                 # tmp | bind | ro | tmpbind
 hostname = ""                # 默认 deskcage-<id>
 extra_args = []
@@ -234,7 +234,7 @@ MOZ_ENABLE_WAYLAND = "1"     # 字符串：固定值
 `home` 的四种模式对应 `tmpfs $HOME`、读写 bind、只读 bind、以及整个家目录的
 `tmpbind`（真实家目录可见但写入丢弃）。`~` 和环境变量在宿主机上展开。
 
-挂载按固定顺序生成，后挂载的覆盖先挂载的：
+未设置 `mounts` 时按以下默认顺序挂载，后挂载的覆盖先挂载的：
 
 1. 基础骨架（`/dev`、`/proc`、`/tmp`、`/var`、`/usr`、`/etc`、`/run`）
 2. home
@@ -246,11 +246,61 @@ MOZ_ENABLE_WAYLAND = "1"     # 字符串：固定值
    这个顺序，因为后一个挂载点在前一个里面）
 8. `extra_args`、环境变量、agent
 
-同一个目标路径出现在多个列表里时只保留最后一次挂载。`--overlay-src` 只作用于紧跟
+同一目标路径的多次挂载也按顺序执行。`--overlay-src` 只作用于紧跟
 其后的 overlay 参数，所以每一对始终相邻。`tmpbind` 源路径不存在时默认跳过，并写入
 实例的 `logs/<id>/sandbox.log`；`tmpbind_strict = true` 时改为启动失败。`tmpbind` 需要宿主
 内核提供 overlayfs，且模块必须在启动沙盒前已经加载（user namespace 内无法触发模块
 自动加载）；`dcage doctor` 会显示其状态。
+
+### 自定义挂载顺序
+
+在配置文件顶层（第一个 `[表名]` 之前）设置 `mounts`，或在 GUI 的「挂载顺序」页拖动条目。
+下面的配置将一个持久化目录挂到沙盒的 `$HOME`，再挂载桌面资源和游戏目录：
+
+```toml
+home = "tmp"
+mounts = [
+    { group = "home" },
+    { type = "rw", src = "~/SandboxData", dst = "~" },
+    { group = "runtime" },
+    { group = "x11" },
+    { group = "devices" },
+    { type = "rw", src = "~/Games" },
+    { type = "ro", src = "~/Themes", dst = "~/.themes", optional = true },
+    { group = "files" },
+]
+```
+
+列表必须包含全部五个组，每组恰好一次。各组按对应设置展开，组之间可以插入任意多项。
+基础文件系统、控制通道和 `extra_args` 的位置不变。
+
+* `ro`、`rw`、`dev` 和 `tmpbind` 使用 `src`，`dst` 默认与源路径相同。前三种默认要求源存在，
+  `optional = true` 才跳过缺失路径；`tmpbind` 沿用 `[files].tmpbind_strict`。
+* `tmpfs`、`dir` 只需要 `dst`。`symlink` 的 `src` 是链接内容，支持相对链接；`chmod` 的
+  `src` 是八进制权限字符串（如 `"0700"`）。二者都需要 `dst`。
+
+GUI 检查覆盖、遮蔽、重复和只读目录下的可写挂载。点击检查结果的路径可跳到对应行；
+「挂载树」显示预计生效的配置挂载。静态检查不会阻止保存，也无法完整推断符号链接、
+`extra_args` 和启动时的路径变化。`dcage profile command ID` 向标准错误输出提示，启动时写入 `sandbox.log`。
+
+### 隔离联网
+
+`network = "host"` 共享宿主网络；`"none"` 创建离线网络。
+使用 `"slirp"` 需要 `unshare` 和 `slirp4netns`。可在 GUI 中选择「隔离联网」，或用
+`dcage profile create games --network slirp` 创建配置。示例中的 `[slirp]` 参数均为默认值：
+
+```toml
+network = "slirp"
+
+[slirp]
+mtu = 65520
+disable_host_loopback = true
+```
+
+每个实例使用独立的网络命名空间、`tap0` 和 DNS 转发器 `10.0.2.3`。默认禁止通过 slirp
+访问宿主回环地址，局域网和宿主其他可达地址仍可能可访问。MTU 范围为 1280–65521。
+实例等待网络就绪后才启动应用；初始化失败时停止，详情见实例的 `network.log`。
+命令预览只展示沙盒参数，网络助手和 DNS 文件由实例管理器负责。
 
 ### 总线模式
 

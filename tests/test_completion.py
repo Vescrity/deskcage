@@ -40,6 +40,7 @@ def engine(env: harness.TestEnv) -> None:
     assert complete.candidates(["profile", "create", "x", "--bus=iso"], 3) == [
         "--bus=isolated",
     ]
+    assert complete.candidates(["profile", "create", "x", "--network=s"], 3) == ["--network=slirp"]
     assert complete.candidates(["keep", "work", ""], 2)[:2] == ["on", "off"]
     assert complete.candidates(
         ["profile", "create", "x", "--home", "tm"], 4

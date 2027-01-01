@@ -11,6 +11,9 @@ from . import tomlwrite
 
 HOME_MODES = ("tmp", "bind", "ro", "tmpbind")
 BUS_MODES = ("none", "isolated", "bridge")
+NETWORK_MODES = ("host", "none", "slirp")
+MOUNT_GROUPS = ("home", "runtime", "x11", "devices", "files")
+MOUNT_TYPES = ("ro", "rw", "dev", "tmpfs", "tmpbind", "symlink", "dir", "chmod")
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _ENV_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -118,13 +121,47 @@ def _table(data: dict, key: str) -> dict:
     return value
 
 
+def default_mounts() -> list[dict]:
+    return [{"group": name} for name in MOUNT_GROUPS]
+
+
+def validate_mount(entry: dict) -> None:
+    if not isinstance(entry, dict):
+        raise ProfileError("mounts must contain inline tables")
+    if "group" in entry:
+        if len(entry) != 1 or entry["group"] not in MOUNT_GROUPS:
+            raise ProfileError(f"invalid mount group: {entry}")
+        return
+    kind = entry.get("type")
+    if kind not in MOUNT_TYPES:
+        raise ProfileError(f"unknown mount type: {kind}")
+    keys = {"type", "dst"}
+    if kind not in ("tmpfs", "dir"):
+        keys.add("src")
+        if not _as_str(entry.get("src"), "mount.src").strip():
+            raise ProfileError("mount.src cannot be empty")
+    if kind in ("ro", "rw", "dev"):
+        keys.add("optional")
+        _as_bool(entry.get("optional", False), "mount.optional")
+    if kind == "chmod" and not re.fullmatch(r"[0-7]{3,4}", entry["src"]):
+        raise ProfileError("chmod src must be an octal mode")
+    if "dst" in entry or kind in ("tmpfs", "dir", "symlink", "chmod"):
+        if not _as_str(entry.get("dst"), "mount.dst").strip():
+            raise ProfileError("mount.dst cannot be empty")
+    if entry.keys() - keys:
+        raise ProfileError(f"unexpected fields for {kind}: {entry.keys() - keys}")
+
+
 @dataclass
 class Profile:
     id: str
     description: str = ""
     command: list[str] = field(default_factory=list)
     keep_alive: bool = True
-    network: bool = True
+    network: str = "host"
+    slirp_mtu: int = 65520
+    slirp_disable_host_loopback: bool = True
+    mounts: list[dict] = field(default_factory=default_mounts)
     home: str = "tmp"
     hostname: str = ""
     extra_args: list[str] = field(default_factory=list)
@@ -159,6 +196,7 @@ class Profile:
         if not isinstance(data, dict):
             raise ProfileError("profile must be a TOML table")
         bus = _table(data, "bus")
+        slirp = _table(data, "slirp")
         files = _table(data, "files")
         devices = _table(data, "devices")
         desktop = _table(data, "desktop")
@@ -179,7 +217,10 @@ class Profile:
             description=_as_str(data.get("description", ""), "description"),
             command=_as_str_list(data.get("command", []), "command"),
             keep_alive=_as_bool(data.get("keep_alive", True), "keep_alive"),
-            network=_as_bool(data.get("network", True), "network"),
+            network=_as_str(data.get("network", "host"), "network"),
+            slirp_mtu=slirp.get("mtu", 65520),
+            slirp_disable_host_loopback=slirp.get("disable_host_loopback", True),
+            mounts=data.get("mounts", default_mounts()),
             home=_as_str(data.get("home", "tmp"), "home"),
             hostname=_as_str(data.get("hostname", ""), "hostname"),
             extra_args=_as_str_list(data.get("extra_args", []), "extra_args"),
@@ -226,6 +267,7 @@ class Profile:
             "home": self.home,
             "hostname": self.hostname,
             "extra_args": list(self.extra_args),
+            "mounts": [dict(item) for item in self.mounts],
             "bus": {"mode": self.bus, "pid_hint": self.bus_pid_hint},
             "files": {
                 "readonly": list(self.readonly),
@@ -248,6 +290,11 @@ class Profile:
                 "a11y": self.a11y,
             },
         }
+        if self.network == "slirp" or self.slirp_mtu != 65520 or not self.slirp_disable_host_loopback:
+            data["slirp"] = {
+                "mtu": self.slirp_mtu,
+                "disable_host_loopback": self.slirp_disable_host_loopback,
+            }
         presets = {group: True for group in ENV_GROUPS if group in self.env_presets}
         if presets:
             data["env-preset"] = presets
@@ -261,6 +308,18 @@ class Profile:
     # ------------------------------------------------------------- validation
 
     def validate(self) -> None:
+        if self.network not in NETWORK_MODES:
+            raise ProfileError(f"network must be one of: {', '.join(NETWORK_MODES)}")
+        if type(self.slirp_mtu) is not int or not 1280 <= self.slirp_mtu <= 65521:
+            raise ProfileError("slirp.mtu must be an integer in 1280..65521")
+        _as_bool(self.slirp_disable_host_loopback, "slirp.disable_host_loopback")
+        if not isinstance(self.mounts, list):
+            raise ProfileError("mounts must be an array")
+        for entry in self.mounts:
+            validate_mount(entry)
+        groups = [item["group"] for item in self.mounts if "group" in item]
+        if sorted(groups) != sorted(MOUNT_GROUPS):
+            raise ProfileError(f"mounts must include each group exactly once: {', '.join(MOUNT_GROUPS)}")
         if not _ID.match(self.id or ""):
             raise ProfileError(f"invalid profile id: {self.id!r}")
         if self.home not in HOME_MODES:

@@ -166,7 +166,7 @@ command = [
     "--new-instance",
 ]
 keep_alive = true
-network = true
+network = "host"
 home = "tmp"                 # tmp | bind | ro | tmpbind
 hostname = ""                # default: deskcage-<id>
 extra_args = []
@@ -258,7 +258,7 @@ The four `home` modes mirror this for `$HOME`: empty tmpfs, read-write bind,
 read-only bind, and a whole-home `tmpbind` overlay.  `~` and environment
 variables are expanded on the host.
 
-Mounts are generated in a fixed order, and a later mount overrides an earlier
+By default, mounts are generated in this order, and a later mount overrides an earlier
 one with the same destination:
 
 1. base skeleton (`/dev`, `/proc`, `/tmp`, `/var`, `/usr`, `/etc`, `/run`)
@@ -271,13 +271,72 @@ one with the same destination:
    in that order, because the second mount lives inside the first)
 8. `extra_args`, environment, agent
 
-If the same destination appears in several lists, only the last mount is kept.
+All entries run in order, including repeated destinations.
 `--overlay-src` only applies to the overlay option directly after it, so every
 pair stays adjacent.  Missing `tmpbind` sources are skipped by default and the
 skip is recorded in the instance's `logs/<id>/sandbox.log`; `tmpbind_strict = true` turns
 that into a startup error.  Tmpbind needs overlayfs from the host kernel, and
 the module must already be loaded before the sandbox starts (a user namespace
 cannot trigger module autoloading); `dcage doctor` reports its status.
+
+### Custom mount order
+
+Set `mounts` at the top level, before the first TOML table, or drag entries on
+the **Mount order** tab. This example mounts a persistent sandbox home before
+desktop sockets and the games directory:
+
+```toml
+home = "tmp"
+mounts = [
+    { group = "home" },
+    { type = "rw", src = "~/SandboxData", dst = "~" },
+    { group = "runtime" },
+    { group = "x11" },
+    { group = "devices" },
+    { type = "rw", src = "~/Games" },
+    { type = "ro", src = "~/Themes", dst = "~/.themes", optional = true },
+    { group = "files" },
+]
+```
+
+The list must include all five groups exactly once. Each expands using
+the profile settings. The
+base filesystem, control channel and `extra_args` stay in their usual positions.
+
+* `ro`, `rw`, `dev` and `tmpbind` take `src`; `dst` defaults to the same path.
+  The first three require a source unless `optional = true`. `tmpbind` follows
+  `[files].tmpbind_strict`.
+* `tmpfs` and `dir` take just `dst`. `symlink` uses `src` as the link text
+  (relative links are supported). `chmod` takes an octal string such as `"0700"`
+  in `src`. Both require `dst`.
+
+The editor checks for hidden, replaced and duplicate mounts and writable
+exceptions. Click either path in a finding to select its
+row. **Mount tree** shows the projected profile mounts. Findings are advisory:
+symlinks, `extra_args` and changes on disk can affect the result. The same
+checks run for `dcage profile command ID` (stderr) and at startup (`sandbox.log`).
+
+### Private networking
+
+`network = "host"` shares the host network. `"none"` creates an offline
+namespace. `"slirp"` requires `unshare` and `slirp4netns`.
+Use `dcage profile create games --network slirp` or select **Private network**
+in the editor. The optional `[slirp]` table below shows the defaults:
+
+```toml
+network = "slirp"
+
+[slirp]
+mtu = 65520
+disable_host_loopback = true
+```
+
+Each instance gets its own network namespace, `tap0` and DNS forwarder at
+`10.0.2.3`. Host loopback access via slirp is blocked by default. LAN and other
+host addresses may still be reachable. The supported MTU range is 1280–65521.
+Applications start only after the helper signals readiness. Setup failure stops
+the instance; check `network.log` for details. The command preview shows the
+sandbox arguments; the instance manager supplies the helper and DNS file.
 
 ### Bus modes
 

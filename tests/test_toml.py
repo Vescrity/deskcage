@@ -6,7 +6,7 @@ import sys
 
 import harness  # noqa: F401 - sets sys.path
 
-from deskcage.profile import Profile, ProfileError
+from deskcage.profile import MOUNT_GROUPS, Profile, ProfileError
 
 
 def roundtrip() -> None:
@@ -15,7 +15,7 @@ def roundtrip() -> None:
         description="browser in a box",
         command=["firefox", "--new-instance"],
         keep_alive=True,
-        network=False,
+        network="none",
         home="bind",
         hostname="work-box",
         bus="isolated",
@@ -72,7 +72,8 @@ def defaults() -> None:
     assert profile.description_line() == "plain"
     assert profile.bus == "bridge"
     assert profile.home == "tmp"
-    assert profile.network is True
+    assert profile.network == "host"
+    assert [entry["group"] for entry in profile.mounts] == list(MOUNT_GROUPS)
     assert profile.keep_alive is True
     assert profile.env == {}
     assert profile.tmpbind == [] and profile.tmpbind_strict is False
@@ -116,6 +117,17 @@ def env_presets_roundtrip() -> None:
 
 def invalid() -> None:
     cases = [
+        'network = "maybe"',
+        'network = true',
+        'network = false',
+        'mounts = []',
+        'network = 1',
+        '[slirp]\nmtu = 65522',
+        '[slirp]\ndisable_host_loopback = "false"',
+        'mounts = [{group="home"}]',
+        'mounts = [{type="rw",src=""}]',
+        'mounts = [{type="symlink",src="xyz"}]',
+        'mounts = [{type="dir",dst="~/tmp",optional=true}]',
         '[bus]\nmode = "carrier-pigeon"\n',
         'home = "elsewhere"\n',
         'command = "not-a-list"\n',
@@ -147,6 +159,10 @@ def invalid() -> None:
 
 
 def main() -> int:
+    custom = Profile(id="net", network="slirp", slirp_mtu=1500, slirp_disable_host_loopback=False)
+    custom.mounts.insert(1, {"type": "rw", "src": "~/data", "dst": "~", "optional": True})
+    assert Profile.from_toml("net", custom.to_toml()) == custom
+    assert 'mounts = [' in Profile(id="new").to_toml()
     roundtrip()
     array_layout()
     defaults()

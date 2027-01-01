@@ -7,6 +7,7 @@ import os
 import shlex
 import sys
 import threading
+from pathlib import Path
 
 from gi.repository import Gio, GLib
 from PyQt6.QtCore import (
@@ -44,6 +45,8 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QSpinBox,
+    QStyle,
     QSplitter,
     QTabWidget,
     QTableWidget,
@@ -58,7 +61,7 @@ from PyQt6.QtWidgets import (
 from . import __version__, logs, sandbox
 from .client import ManagerClient, ManagerError  # noqa: F401
 from .config import ConfigError, Store
-from .profile import ENV_GROUPS, Profile, ProfileError
+from .profile import ENV_GROUPS, MOUNT_TYPES, Profile, ProfileError, default_mounts, validate_mount
 from .translation import TranslationManager
 
 
@@ -455,6 +458,199 @@ class PathListEditor(QWidget):
 # --------------------------------------------------------------------- editor
 
 
+class MountDialog(QDialog):
+    def __init__(self, entry: dict, parent):
+        super().__init__(parent)
+        self.setWindowTitle(self.tr("Custom mount"))
+        self.resize(490, 200)
+        form = QFormLayout(self)
+        self.kind = QComboBox()
+        self.kind.addItems(MOUNT_TYPES)
+        self.kind.setCurrentText(entry.get("type", "rw"))
+        self.src = QLineEdit(entry.get("src", ""))
+        self.dst = QLineEdit(entry.get("dst", ""))
+        self.optional = QCheckBox(self.tr("Skip missing source"))
+        self.optional.setChecked(entry.get("optional", False))
+        form.addRow(self.tr("Mount type"), self.kind)
+        form.addRow(self.tr("Source / mode"), self.src)
+        form.addRow(self.tr("Destination"), self.dst)
+        form.addRow(self.optional)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        form.addRow(buttons)
+        self.kind.currentTextChanged.connect(self._update)
+        self._update()
+
+    def _update(self):
+        kind = self.kind.currentText()
+        self.src.setEnabled(kind not in ("tmpfs", "dir"))
+        self.src.setPlaceholderText("0755" if kind == "chmod" else "")
+        self.optional.setEnabled(kind in ("ro", "rw", "dev"))
+        same = kind in ("ro", "rw", "dev", "tmpbind")
+        self.dst.setPlaceholderText(self.tr("Defaults to source") if same else "")
+
+    def accept(self):
+        entry = {"type": self.kind.currentText()}
+        if self.src.isEnabled():
+            entry["src"] = self.src.text().strip()
+        if self.dst.text().strip():
+            entry["dst"] = self.dst.text().strip()
+        if self.optional.isEnabled() and self.optional.isChecked():
+            entry["optional"] = True
+        try:
+            validate_mount(entry)
+        except ProfileError as exc:
+            QMessageBox.warning(self, self.tr("Invalid mount"), str(exc))
+            return
+        self.entry = entry
+        super().accept()
+
+
+class MountOrder(QWidget):
+    changed = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        hint = QLabel(self.tr("Drag rows to reorder. Base filesystems come first; the control channel follows this list."))
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        self.order = QListWidget()
+        self.order.setDragDropMode(QListWidget.DragDropMode.InternalMove)
+        self.order.model().rowsMoved.connect(self.changed)
+        self.order.itemDoubleClicked.connect(lambda: self.edit(False))
+        layout.addWidget(self.order, 2)
+        row = QHBoxLayout()
+        layout.addLayout(row)
+        for label, callback in (
+            (self.tr("Add mount"), lambda: self.edit(True)),
+            (self.tr("Edit"), lambda: self.edit(False)),
+            (self.tr("Remove"), self.remove),
+            (self.tr("Reset order"), self.reset),
+            (self.tr("Mount tree"), self.show_tree),
+        ):
+            button = QPushButton(label)
+            button.clicked.connect(callback)
+            row.addWidget(button)
+        self.note = QLabel(self.tr("Mounts run in order. Optional paths, symlinks and extra arguments may change the result."))
+        self.note.setWordWrap(True)
+        layout.addWidget(self.note)
+        self.issues = QTreeWidget()
+        self.issues.setHeaderLabels([self.tr("Finding"), self.tr("Earlier"), self.tr("Later")])
+        self.issues.setRootIsDecorated(False)
+        self.issues.header().setStretchLastSection(False)
+        self.issues.header().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self.issues.itemClicked.connect(self._jump)
+        layout.addWidget(self.issues, 1)
+        self.rows = []
+        self.effective = []
+
+    def _jump(self, item, column):
+        issue = item.data(0, Qt.ItemDataRole.UserRole)
+        self.order.setCurrentRow(issue.later if column == 2 else issue.earlier)
+
+    def load(self, entries):
+        self.order.clear()
+        for entry in entries:
+            self._insert(self.order.count(), entry)
+
+    def _insert(self, index, entry):
+        item = QListWidgetItem()
+        item.setData(Qt.ItemDataRole.UserRole, entry)
+        self.order.insertItem(index, item)
+
+    def entries(self):
+        return [self.order.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.order.count())]
+
+    def edit(self, new):
+        current = self.order.currentItem()
+        if not new and (not current or "group" in current.data(Qt.ItemDataRole.UserRole)):
+            return
+        dialog = MountDialog({} if new else current.data(Qt.ItemDataRole.UserRole), self)
+        if dialog.exec():
+            if new:
+                index = self.order.currentRow()+1 if current else self.order.count()
+                self._insert(index, dialog.entry)
+                self.order.setCurrentRow(index)
+            else:
+                current.setData(Qt.ItemDataRole.UserRole, dialog.entry)
+            self.changed.emit()
+        dialog.deleteLater()
+
+    def remove(self):
+        item = self.order.currentItem()
+        if item and "group" not in item.data(Qt.ItemDataRole.UserRole):
+            self.order.takeItem(self.order.currentRow())
+            self.changed.emit()
+
+    def reset(self):
+        if self.entries() == default_mounts():
+            return
+        if QMessageBox.question(self, self.tr("Reset order"), self.tr("Remove custom mounts and restore the default order?")) == QMessageBox.StandardButton.Yes:
+            self.load(default_mounts())
+            self.changed.emit()
+
+    def update_analysis(self, profile):
+        layout = sandbox.preview_layout("preview")
+        self.rows = sandbox.mount_rows(profile, layout)
+        self.effective = [m for row in self.rows for m in row]
+        issues = sandbox.analyze_mounts(self.rows)
+        names = {
+            "hidden": self.tr("Hidden by parent"), "replaced": self.tr("Replaced"),
+            "duplicate": self.tr("Duplicate"), "writable": self.tr("Writable exception"),
+            "symlink": self.tr("Check symlink"),
+        }
+        self.issues.clear()
+        tips = [[] for _ in self.rows]
+        for issue in issues:
+            left, right = f"#{issue.earlier+1} {issue.path}", f"#{issue.later+1} {issue.target}"
+            label = names[issue.kind]
+            item = QTreeWidgetItem(self.issues, [label, left, right])
+            icon = {
+                "hidden": QStyle.StandardPixmap.SP_MessageBoxCritical,
+                "replaced": QStyle.StandardPixmap.SP_MessageBoxCritical,
+                "writable": QStyle.StandardPixmap.SP_MessageBoxInformation,
+            }.get(issue.kind, QStyle.StandardPixmap.SP_MessageBoxWarning)
+            item.setIcon(0, self.style().standardIcon(icon))
+            item.setData(0, Qt.ItemDataRole.UserRole, issue)
+            for index in {issue.earlier, issue.later}:
+                tips[index].append(f"{label}: {left} → {right}")
+        for i, entry in enumerate(profile.mounts):
+            item = self.order.item(i)
+            if "group" in entry:
+                text = f"[{entry['group']}]  ({len(self.rows[i])})"
+            else:
+                paths = " → ".join(entry[k] for k in ("src", "dst") if k in entry)
+                text = f"{entry['type']}  {paths}"
+                if not self.rows[i] or self.rows[i][0].skipped():
+                    text += self.tr(" (skipped)")
+            suffix = f"   ⚠ {len(tips[i])}" if tips[i] else ""
+            item.setText(f"{i+1}.  {text}{suffix}")
+            item.setToolTip("\n".join(tips[i] + [shlex.join(m.argv()) for m in self.rows[i]]))
+        return len(issues)
+
+    def show_tree(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle(self.tr("Mount tree"))
+        dialog.resize(740, 540)
+        tree = QTreeWidget()
+        tree.setHeaderLabels([self.tr("Destination"), self.tr("Mount type"), self.tr("Source / mode")])
+        QVBoxLayout(dialog).addWidget(tree)
+        nodes = {Path("/"): QTreeWidgetItem(tree, ["/"])}
+        for mount in sandbox.visible_mounts(self.effective):
+            path = Path(mount.dest)
+            for part in [*reversed(path.parents), path]:
+                if part not in nodes:
+                    nodes[part] = QTreeWidgetItem(nodes[part.parent], [part.name])
+            nodes[path].setText(1, mount.kind)
+            nodes[path].setText(2, mount.source)
+        tree.expandAll()
+        tree.resizeColumnToContents(0)
+        dialog.exec()
+        dialog.deleteLater()
+
+
 class ProfileEditor(QDialog):
     _PREVIEW_MIN_HEIGHT = 160
     _PREVIEW_HEIGHT = 350
@@ -482,10 +678,12 @@ class ProfileEditor(QDialog):
             self.profile = store.load(profile_id)
 
         tabs = QTabWidget()
+        self.mount_order = MountOrder()
         for page, label in (
             (self._general_tab(), self.tr("General")),
             (self._files_tab(), self.tr("Files")),
             (self._devices_tab(), self.tr("Devices")),
+            (self.mount_order, self.tr("Mount order")),
             (self._env_tab(), self.tr("Environment")),
         ):
             scroll = QScrollArea()
@@ -494,6 +692,7 @@ class ProfileEditor(QDialog):
             scroll.setWidget(page)
             tabs.addTab(scroll, label)
         self._tabs = tabs
+        self._mount_page = tabs.widget(tabs.count() - 2)
         self._env_page = tabs.widget(tabs.count() - 1)
         tabs.currentChanged.connect(self._tab_changed)
 
@@ -518,6 +717,9 @@ class ProfileEditor(QDialog):
         self._apply_preview_room()
         self._load(self.profile)
         self._connect_preview()
+        self.mount_order.changed.connect(self._refresh_preview)
+        self.mount_order.changed.connect(self._update_warnings)
+        self.mount_order.order.currentRowChanged.connect(self._schedule_preview)
         self._update_warnings()
         self._refresh_preview()
         self._baseline = self._collect_profile().to_dict()
@@ -613,8 +815,7 @@ class ProfileEditor(QDialog):
         return super().eventFilter(obj, event)
 
     def _schedule_preview(self, *_args) -> None:
-        if self._preview_key:
-            self._preview_timer.start(150)
+        self._preview_timer.start(150)
 
     def _tab_changed(self, index: int) -> None:
         self._apply_preview_room()
@@ -622,6 +823,8 @@ class ProfileEditor(QDialog):
             return
         self._preview_key = None
         self.preview.clear()
+        if self._tabs.widget(index) is self._mount_page:
+            self._refresh_preview()
 
     def _show_option_preview(self, key: str) -> None:
         self._preview_key = key
@@ -652,6 +855,19 @@ class ProfileEditor(QDialog):
         self._apply_preview_room()
 
     def _refresh_preview(self) -> None:
+        try:
+            profile = self._collect_profile()
+            count = self.mount_order.update_analysis(profile)
+            title = self.tr("Mount order") + (f" ({count})" if count else "")
+            self._tabs.setTabText(self._tabs.indexOf(self._mount_page), title)
+        except ValueError as exc:
+            self.preview.setPlainText(self.tr("Preview unavailable: {}").format(str(exc)))
+            return
+        if self._tabs.currentWidget() is self._mount_page:
+            row = self.mount_order.order.currentRow()
+            mounts = self.mount_order.rows[row] if row >= 0 else self.mount_order.effective
+            self.preview.setPlainText("\n".join(shlex.join(m.argv()) for m in mounts))
+            return
         key = self._preview_key
         if not key:
             self.preview.clear()
@@ -719,7 +935,9 @@ class ProfileEditor(QDialog):
         CommandDialog(profile, self).exec()
 
     def _update_warnings(self, *_args) -> None:
-        paths = self.tmpbind_edit.paths()
+        paths = self.tmpbind_edit.paths() + [
+            m["src"] for m in self.mount_order.entries() if m.get("type") == "tmpbind"
+        ]
         missing = {
             sandbox.expand_path(value)
             for value in paths
@@ -771,9 +989,21 @@ class ProfileEditor(QDialog):
         self.keep_check.setToolTip(
             self.tr("Keep the sandbox running after its last process exits.")
         )
-        self.network_check = QCheckBox(self.tr("Allow network access"))
-        self.network_check.setToolTip(
-            self.tr("Share the host network namespace instead of creating a private one.")
+        self.network_combo = QComboBox()
+        self.network_combo.addItem(self.tr("Host network"), "host")
+        self.network_combo.addItem(self.tr("Offline"), "none")
+        self.network_combo.addItem(self.tr("Private network (slirp4netns)"), "slirp")
+        self.slirp_options = QWidget()
+        options = QHBoxLayout(self.slirp_options)
+        options.setContentsMargins(0, 0, 0, 0)
+        self.mtu = QSpinBox()
+        self.mtu.setRange(1280, 65521)
+        self.mtu.setPrefix("MTU ")
+        self.block_loopback = QCheckBox(self.tr("Block host loopback"))
+        options.addWidget(self.mtu)
+        options.addWidget(self.block_loopback)
+        self.network_combo.currentIndexChanged.connect(
+            lambda: self.slirp_options.setVisible(self.network_combo.currentData() == "slirp")
         )
 
         self.bus_combo = QComboBox()
@@ -864,7 +1094,8 @@ class ProfileEditor(QDialog):
         form.addRow("", self.pid_hint_check)
         form.addRow(bus_hint)
         form.addRow(self.tr("Home directory"), self.home_combo)
-        form.addRow("", self.network_check)
+        form.addRow(self.tr("Network"), self.network_combo)
+        form.addRow("", self.slirp_options)
         form.addRow("", self.keep_check)
         form.addRow(self.tr("Hostname"), self.hostname_edit)
         form.addRow(self.tr("Extra bwrap args"), self.extra_edit)
@@ -1222,7 +1453,11 @@ class ProfileEditor(QDialog):
         self.description_edit.setText(profile.description)
         self.command_edit.setText(shlex.join(profile.command))
         self.keep_check.setChecked(profile.keep_alive)
-        self.network_check.setChecked(profile.network)
+        self.mount_order.load(profile.mounts)
+        self.network_combo.setCurrentIndex(self.network_combo.findData(profile.network))
+        self.slirp_options.setVisible(profile.network == "slirp")
+        self.mtu.setValue(profile.slirp_mtu)
+        self.block_loopback.setChecked(profile.slirp_disable_host_loopback)
         index = self.home_combo.findData(profile.home)
         self.home_combo.setCurrentIndex(index if index >= 0 else 0)
         self.hostname_edit.setText(profile.hostname)
@@ -1266,7 +1501,10 @@ class ProfileEditor(QDialog):
             else []
         )
         profile.keep_alive = self.keep_check.isChecked()
-        profile.network = self.network_check.isChecked()
+        profile.network = self.network_combo.currentData()
+        profile.slirp_mtu = self.mtu.value()
+        profile.slirp_disable_host_loopback = self.block_loopback.isChecked()
+        profile.mounts = self.mount_order.entries()
         profile.home = self.home_combo.currentData()
         profile.hostname = self.hostname_edit.text().strip()
         profile.extra_args = self._lines(self.extra_edit)
